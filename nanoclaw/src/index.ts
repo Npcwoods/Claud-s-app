@@ -1,9 +1,5 @@
-import makeWASocket, {
-  useMultiFileAuthState,
-  DisconnectReason,
-  makeCacheableSignalKeyStore,
-  WASocket
-} from '@whiskeysockets/baileys';
+import { Telegraf, Context } from 'telegraf';
+import { Message } from 'telegraf/types';
 import pino from 'pino';
 import { exec, execSync } from 'child_process';
 import fs from 'fs';
@@ -32,17 +28,19 @@ const logger = pino({
   transport: { target: 'pino-pretty', options: { colorize: true } }
 });
 
-let sock: WASocket;
+let bot: Telegraf;
 let lastTimestamp = '';
 let sessions: Session = {};
 let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
 
-async function setTyping(jid: string, isTyping: boolean): Promise<void> {
+async function setTyping(chatId: string, isTyping: boolean): Promise<void> {
   try {
-    await sock.sendPresenceUpdate(isTyping ? 'composing' : 'paused', jid);
+    if (isTyping) {
+      await bot.telegram.sendChatAction(chatId, 'typing');
+    }
   } catch (err) {
-    logger.debug({ jid, err }, 'Failed to update typing status');
+    logger.debug({ chatId, err }, 'Failed to update typing status');
   }
 }
 
@@ -73,8 +71,8 @@ function registerGroup(jid: string, group: RegisteredGroup): void {
 }
 
 /**
- * Sync group metadata from WhatsApp.
- * Fetches all participating groups and stores their names in the database.
+ * Sync group metadata from Telegram.
+ * For Telegram, we update group names when we receive messages from them.
  * Called on startup, daily, and on-demand via IPC.
  */
 async function syncGroupMetadata(force = false): Promise<void> {
@@ -92,19 +90,12 @@ async function syncGroupMetadata(force = false): Promise<void> {
   }
 
   try {
-    logger.info('Syncing group metadata from WhatsApp...');
-    const groups = await sock.groupFetchAllParticipating();
+    logger.info('Syncing group metadata from Telegram...');
 
-    let count = 0;
-    for (const [jid, metadata] of Object.entries(groups)) {
-      if (metadata.subject) {
-        updateChatName(jid, metadata.subject);
-        count++;
-      }
-    }
-
+    // For Telegram groups, we can only get info about groups the bot is in
+    // This will be updated as messages come in
     setLastGroupSync();
-    logger.info({ count }, 'Group metadata synced');
+    logger.info('Group metadata sync completed');
   } catch (err) {
     logger.error({ err }, 'Failed to sync group metadata');
   }
@@ -119,7 +110,7 @@ function getAvailableGroups(): AvailableGroup[] {
   const registeredJids = new Set(Object.keys(registeredGroups));
 
   return chats
-    .filter(c => c.jid !== '__group_sync__' && c.jid.endsWith('@g.us'))
+    .filter(c => c.jid !== '__group_sync__' && (c.jid.startsWith('-') || c.jid.includes('group')))
     .map(c => ({
       jid: c.jid,
       name: c.name,
@@ -213,12 +204,12 @@ async function runAgent(group: RegisteredGroup, prompt: string, chatJid: string)
   }
 }
 
-async function sendMessage(jid: string, text: string): Promise<void> {
+async function sendMessage(chatId: string, text: string): Promise<void> {
   try {
-    await sock.sendMessage(jid, { text });
-    logger.info({ jid, length: text.length }, 'Message sent');
+    await bot.telegram.sendMessage(chatId, text);
+    logger.info({ chatId, length: text.length }, 'Message sent');
   } catch (err) {
-    logger.error({ jid, err }, 'Failed to send message');
+    logger.error({ chatId, err }, 'Failed to send message');
   }
 }
 
@@ -472,78 +463,84 @@ async function processTaskIpc(
   }
 }
 
-async function connectWhatsApp(): Promise<void> {
+async function connectTelegram(): Promise<void> {
   const authDir = path.join(STORE_DIR, 'auth');
-  fs.mkdirSync(authDir, { recursive: true });
+  const tokenPath = path.join(authDir, 'telegram-token.txt');
 
-  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  if (!fs.existsSync(tokenPath)) {
+    const msg = 'Telegram bot token not found. Run /setup in Claude Code.';
+    logger.error(msg);
+    console.error('\n╔════════════════════════════════════════════════════════════════╗');
+    console.error('║  FATAL: Telegram bot token not found                          ║');
+    console.error('║                                                                ║');
+    console.error('║  Run /setup to configure your Telegram bot token              ║');
+    console.error('╚════════════════════════════════════════════════════════════════╝\n');
+    process.exit(1);
+  }
 
-  sock = makeWASocket({
-    auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
-    printQRInTerminal: false,
-    logger,
-    browser: ['NanoClaw', 'Chrome', '1.0.0']
-  });
+  const token = fs.readFileSync(tokenPath, 'utf-8').trim();
+  bot = new Telegraf(token);
 
-  sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update;
+  // Handle text messages
+  bot.on('text', async (ctx) => {
+    const msg = ctx.message as Message.TextMessage;
+    const chatId = msg.chat.id.toString();
+    const timestamp = new Date(msg.date * 1000).toISOString();
+    const content = msg.text;
+    const senderId = msg.from.id.toString();
+    const senderName = msg.from.username || msg.from.first_name || senderId;
+    const msgId = msg.message_id.toString();
+    const isFromMe = msg.from.is_bot;
 
-    if (qr) {
-      const msg = 'WhatsApp authentication required. Run /setup in Claude Code.';
-      logger.error(msg);
-      exec(`osascript -e 'display notification "${msg}" with title "NanoClaw" sound name "Basso"'`);
-      setTimeout(() => process.exit(1), 1000);
+    // Get chat name
+    let chatName = chatId;
+    if (msg.chat.type === 'group' || msg.chat.type === 'supergroup') {
+      chatName = msg.chat.title || chatId;
+    } else if (msg.chat.type === 'private') {
+      chatName = `${msg.chat.first_name || ''} ${msg.chat.last_name || ''}`.trim() || chatId;
     }
 
-    if (connection === 'close') {
-      const reason = (lastDisconnect?.error as any)?.output?.statusCode;
-      const shouldReconnect = reason !== DisconnectReason.loggedOut;
-      logger.info({ reason, shouldReconnect }, 'Connection closed');
+    // Always store chat metadata for group discovery
+    storeChatMetadata(chatId, timestamp, chatName);
 
-      if (shouldReconnect) {
-        logger.info('Reconnecting...');
-        connectWhatsApp();
-      } else {
-        logger.info('Logged out. Run /setup to re-authenticate.');
-        process.exit(0);
-      }
-    } else if (connection === 'open') {
-      logger.info('Connected to WhatsApp');
-      // Sync group metadata on startup (respects 24h cache)
-      syncGroupMetadata().catch(err => logger.error({ err }, 'Initial group sync failed'));
-      // Set up daily sync timer
-      setInterval(() => {
-        syncGroupMetadata().catch(err => logger.error({ err }, 'Periodic group sync failed'));
-      }, GROUP_SYNC_INTERVAL_MS);
-      startSchedulerLoop({
-        sendMessage,
-        registeredGroups: () => registeredGroups,
-        getSessions: () => sessions
-      });
-      startIpcWatcher();
-      startMessageLoop();
+    // Only store full message content for registered groups
+    if (registeredGroups[chatId]) {
+      storeMessage(msgId, chatId, senderId, senderName, content, timestamp, isFromMe);
     }
   });
 
-  sock.ev.on('creds.update', saveCreds);
+  // Start bot
+  try {
+    await bot.launch();
+    logger.info('Connected to Telegram');
 
-  sock.ev.on('messages.upsert', ({ messages }) => {
-    for (const msg of messages) {
-      if (!msg.message) continue;
-      const chatJid = msg.key.remoteJid;
-      if (!chatJid || chatJid === 'status@broadcast') continue;
+    // Get bot info
+    const botInfo = await bot.telegram.getMe();
+    logger.info({ username: botInfo.username, id: botInfo.id }, 'Bot info');
 
-      const timestamp = new Date(Number(msg.messageTimestamp) * 1000).toISOString();
+    // Sync group metadata on startup (respects 24h cache)
+    syncGroupMetadata().catch(err => logger.error({ err }, 'Initial group sync failed'));
 
-      // Always store chat metadata for group discovery
-      storeChatMetadata(chatJid, timestamp);
+    // Set up daily sync timer
+    setInterval(() => {
+      syncGroupMetadata().catch(err => logger.error({ err }, 'Periodic group sync failed'));
+    }, GROUP_SYNC_INTERVAL_MS);
 
-      // Only store full message content for registered groups
-      if (registeredGroups[chatJid]) {
-        storeMessage(msg, chatJid, msg.key.fromMe || false, msg.pushName || undefined);
-      }
-    }
-  });
+    startSchedulerLoop({
+      sendMessage,
+      registeredGroups: () => registeredGroups,
+      getSessions: () => sessions
+    });
+    startIpcWatcher();
+    startMessageLoop();
+  } catch (err) {
+    logger.error({ err }, 'Failed to launch bot');
+    process.exit(1);
+  }
+
+  // Enable graceful stop
+  process.once('SIGINT', () => bot.stop('SIGINT'));
+  process.once('SIGTERM', () => bot.stop('SIGTERM'));
 }
 
 async function startMessageLoop(): Promise<void> {
@@ -598,7 +595,7 @@ async function main(): Promise<void> {
   initDatabase();
   logger.info('Database initialized');
   loadState();
-  await connectWhatsApp();
+  await connectTelegram();
 }
 
 main().catch(err => {

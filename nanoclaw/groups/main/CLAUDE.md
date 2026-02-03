@@ -47,15 +47,16 @@ Read the CLAUDE.md files in each folder for role-specific context and workflows.
 - Team: Gavriel (founder, sales & client work), Lazer (founder, dealflow), Ali (PM)
 - Obsidian-based workflow with Kanban boards (PIPELINE.md, PORTFOLIO.md)
 
-## WhatsApp Formatting
+## Telegram Formatting
 
-Do NOT use markdown headings (##) in WhatsApp messages. Only use:
+Telegram supports markdown formatting. You can use:
 - *Bold* (asterisks)
 - _Italic_ (underscores)
 - • Bullets (bullet points)
 - ```Code blocks``` (triple backticks)
+- Headings (## for h2, ### for h3)
 
-Keep messages clean and readable for WhatsApp.
+Keep messages clean and readable for Telegram.
 
 ---
 
@@ -89,7 +90,7 @@ Available groups are provided in `/workspace/ipc/available_groups.json`:
 {
   "groups": [
     {
-      "jid": "120363336345536173@g.us",
+      "jid": "-1001234567890",
       "name": "Family Chat",
       "lastActivity": "2026-01-31T12:00:00.000Z",
       "isRegistered": false
@@ -99,7 +100,7 @@ Available groups are provided in `/workspace/ipc/available_groups.json`:
 }
 ```
 
-Groups are ordered by most recent activity. The list is synced from WhatsApp daily.
+Groups are ordered by most recent activity. The list is synced from Telegram daily.
 
 If a group the user mentions isn't in the list, request a fresh sync:
 
@@ -115,7 +116,7 @@ Then wait a moment and re-read `available_groups.json`.
 sqlite3 /workspace/project/store/messages.db "
   SELECT jid, name, last_message_time
   FROM chats
-  WHERE jid LIKE '%@g.us' AND jid != '__group_sync__'
+  WHERE (CAST(jid AS INTEGER) < 0 OR jid LIKE '%group%') AND jid != '__group_sync__'
   ORDER BY last_message_time DESC
   LIMIT 10;
 "
@@ -127,7 +128,7 @@ Groups are registered in `/workspace/project/data/registered_groups.json`:
 
 ```json
 {
-  "1234567890-1234567890@g.us": {
+  "-1001234567890": {
     "name": "Family Chat",
     "folder": "family-chat",
     "trigger": "@Andy",
@@ -137,7 +138,7 @@ Groups are registered in `/workspace/project/data/registered_groups.json`:
 ```
 
 Fields:
-- **Key**: The WhatsApp JID (unique identifier for the chat)
+- **Key**: The Telegram chat ID (unique identifier for the chat, negative for groups)
 - **name**: Display name for the group
 - **folder**: Folder name under `groups/` for this group's files and memory
 - **trigger**: The trigger word (usually same as global, but could differ)
@@ -163,7 +164,7 @@ Groups can have extra directories mounted. Add `containerConfig` to their entry:
 
 ```json
 {
-  "1234567890@g.us": {
+  "-1001234567890": {
     "name": "Dev Team",
     "folder": "dev-team",
     "trigger": "@Andy",
